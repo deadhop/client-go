@@ -1,0 +1,43 @@
+# A Go module needs no registry upload: the tag is the release. This workflow
+# checks the tagged commit, makes a GitHub Release, and asks the Go module
+# proxy to fetch the version, so `go get` and pkg.go.dev see it at once.
+#
+# Release: push the tag vX.Y.Z (see RELEASING.md).
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the GitHub Release
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+      - name: Tag matches the version constant
+        run: |
+          v="$(sed -n 's/^const Version = "\(.*\)"$/\1/p' *.go | head -1)"
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "Version is $v, the tag is $GITHUB_REF_NAME" >&2; exit 1; }
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test -race ./...
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+      - name: Ask the module proxy to fetch it
+        run: |
+          mod="$(go list -m)"
+          for i in 1 2 3 4 5; do
+            GOPROXY=https://proxy.golang.org GOFLAGS=-mod=mod go list -m "$mod@$GITHUB_REF_NAME" && exit 0
+            sleep 20
+          done
+          exit 1
