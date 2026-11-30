@@ -1,0 +1,3 @@
+* text=auto eol=lf
+# Checked byte for byte (the NIP-44 vectors have a published checksum).
+testdata/** -text
