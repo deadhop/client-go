@@ -63,9 +63,9 @@ Create one `Client` per process and share it: it is safe for concurrent use. It 
 first use, keeps one connection, and tries again on the next call after a failure. Every call
 takes a `context.Context`; a deadline or a cancellation stops it.
 
-**Who signs.** Leave `SecretKey` empty and the client makes a throwaway key: a guest, who can
-create invoices only if the service allows public invoicing, and mines the proof of work it
-asks for first (across every CPU; tens of milliseconds at 16 bits). Set an `nsec` (or hex)
+**Who signs.** Leave `SecretKey` empty and the client makes a throwaway key: a guest. A guest can create
+invoices only if the service allows public invoicing, and first mines the proof of work it asks
+for (across every CPU; tens of milliseconds at 16 bits). Set an `nsec` (or hex)
 whose public key is in the service's operators (`DEADHOP_ADMINS`) to skip the work. **An
 operator key can also manage the service:** keep it in your server's secrets. See
 [Give your backend a key](https://deadhop.run/docs/integrate-backend.html#give-your-backend-a-key).

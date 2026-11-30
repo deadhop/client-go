@@ -35,9 +35,10 @@ jobs:
         run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
       - name: Ask the module proxy to fetch it
         run: |
-          mod="$(go list -m)"
-          for i in 1 2 3 4 5; do
-            GOPROXY=https://proxy.golang.org GOFLAGS=-mod=mod go list -m "$mod@$GITHUB_REF_NAME" && exit 0
+          url="https://proxy.golang.org/github.com/deadhop/client-go/@v/$GITHUB_REF_NAME.info"
+          for i in 1 2 3 4 5 6; do
+            curl -fsS "$url" && exit 0
             sleep 20
           done
+          echo "the module proxy has not fetched $GITHUB_REF_NAME yet" >&2
           exit 1
