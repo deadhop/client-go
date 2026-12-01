@@ -438,6 +438,109 @@ func TestARelayThatDroppedIsRedialed(t *testing.T) {
 	}
 }
 
+// waitDropped waits until the client has noticed that the relay dropped it.
+func waitDropped(t *testing.T, c *Client) {
+	t.Helper()
+	c.mu.Lock()
+	tr := c.sess.t
+	c.mu.Unlock()
+	for deadline := time.Now().Add(3 * time.Second); len(tr.openRelays()) > 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the drop went unnoticed")
+		}
+	}
+}
+
+// checkAuths checks that the relay saw one AUTH per connection, each signed by
+// the caller's session key and answering that connection's own challenge.
+func checkAuths(t *testing.T, s *fakeService, c *Client, want int) {
+	t.Helper()
+	var auths []*event
+	s.set(func() { auths = slices.Clone(s.auths) })
+	if len(auths) != want {
+		t.Fatalf("%d AUTH events, want %d", len(auths), want)
+	}
+	seen := map[string]bool{}
+	for _, a := range auths {
+		// The fake relay checked the kind, the tags and the signature.
+		if a.Pubkey != c.Pubkey() {
+			t.Fatalf("AUTH signed by %s, not the session key %s", a.Pubkey, c.Pubkey())
+		}
+		ch := a.tag("challenge")[1]
+		if seen[ch] {
+			t.Fatal("a challenge was answered twice")
+		}
+		seen[ch] = true
+	}
+}
+
+// A relay that holds the subscription until the connection authenticates as
+// its key delivers the replies once the client answers its challenge, and
+// asks again after a reconnect.
+func TestARelayThatAsksForAuthGetsItFromTheSessionKey(t *testing.T) {
+	s := newFakeService(t)
+	s.set(func() { s.auth = "hold" })
+	s.setTool("get_invoice", toolResult(testInvoice(nil)))
+	c := testClient(t, s, Options{})
+	ctx := context.Background()
+	if _, err := c.Info(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkAuths(t, s, c, 1)
+	s.dropAll()
+	waitDropped(t, c)
+	if _, err := c.GetInvoice(ctx, "0123456789abcdef0123456789abcdef"); err != nil {
+		t.Fatal(err)
+	}
+	checkAuths(t, s, c, 2)
+	var reqs int
+	s.set(func() { reqs = s.reqs })
+	if reqs != 2 {
+		t.Fatalf("%d REQs, want one per connection", reqs)
+	}
+}
+
+// A relay that never sends a challenge gets no AUTH, and works as before.
+func TestARelayThatNeverAsksGetsNoAuth(t *testing.T) {
+	s := newFakeService(t)
+	c := testClient(t, s, Options{})
+	if _, err := c.Info(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var frames, reqs int
+	s.set(func() { frames, reqs = s.authFrames, s.reqs })
+	if frames != 0 || reqs != 1 {
+		t.Fatalf("%d AUTH, %d REQ", frames, reqs)
+	}
+}
+
+// A relay that closes the subscription with auth-required gets the AUTH and
+// the subscription again, once: a second CLOSED is not answered with a third
+// REQ.
+func TestAuthRequiredClosedIsAnsweredWithOneResubscribe(t *testing.T) {
+	s := newFakeService(t)
+	s.set(func() { s.auth = "close" })
+	s.setTool("get_invoice", toolResult(testInvoice(nil)))
+	c := testClient(t, s, Options{})
+	ctx := context.Background()
+	if _, err := c.Info(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkAuths(t, s, c, 1)
+	var reqs int
+	s.set(func() { reqs = s.reqs })
+	if reqs != 2 {
+		t.Fatalf("%d REQs, want 2", reqs)
+	}
+	s.closeAll("auth-required: again")
+	time.Sleep(200 * time.Millisecond)
+	var frames int
+	s.set(func() { frames, reqs = s.authFrames, s.reqs })
+	if frames != 1 || reqs != 2 {
+		t.Fatalf("%d AUTH, %d REQ after a second CLOSED", frames, reqs)
+	}
+}
+
 // A relay that accepts TCP and never completes the handshake must not slow
 // down calls while another relay is open: it is redialed in the background.
 func TestAnUnreachableRelayDoesNotSlowCallsDown(t *testing.T) {

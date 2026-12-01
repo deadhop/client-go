@@ -10,6 +10,13 @@ package deadhop
 // signature by the service's key, and names the request's event id in an "e"
 // tag. Anyone can publish a wrap addressed to us, so without these checks a
 // stranger could answer for the service.
+//
+// A relay may ask who is reading (NIP-42): it sends a challenge, and the
+// transport answers it once per connection with a kind 22242 event signed by
+// the session key, the key replies are addressed to. A relay that keeps
+// replies for the key they name holds or closes the subscription until then;
+// when it closes it with "auth-required:", the subscription is sent again,
+// once. A relay that never asks sees no difference.
 
 import (
 	"bytes"
@@ -31,6 +38,7 @@ const (
 	kindContextVM         = 25910
 	kindGiftWrap          = 1059
 	kindEphemeralGiftWrap = 21059
+	kindAuth              = 22242
 	maxMessage            = 1 << 20
 	pingInterval          = 20 * time.Second
 	pingTimeout           = 10 * time.Second
@@ -47,6 +55,13 @@ type ack struct {
 type conn struct {
 	ws   *websocket.Conn
 	done chan struct{} // closed when the reader stops
+	req  []byte        // the subscription sent when the connection opened
+
+	// Only the reader touches these, so they need no lock.
+	challenge string // the relay's latest NIP-42 challenge
+	answered  string // the challenge last answered
+	resent    bool   // the subscription was sent again after an auth-required CLOSED
+	owed      bool   // an auth-required CLOSED came before any challenge
 
 	mu     sync.Mutex
 	acks   map[string]chan ack
@@ -93,7 +108,7 @@ func (r *relay) open(ctx context.Context, req []byte) error {
 		_ = ws.CloseNow()
 		return err
 	}
-	c := &conn{ws: ws, done: make(chan struct{}), acks: map[string]chan ack{}}
+	c := &conn{ws: ws, done: make(chan struct{}), req: req, acks: map[string]chan ack{}}
 	r.mu.Lock()
 	if r.t.isClosed() {
 		r.mu.Unlock()
@@ -168,8 +183,68 @@ func (r *relay) read(c *conn) {
 				ch <- ack{string(bytes.TrimSpace(msg[2])) == "true", why}
 			}
 			c.mu.Unlock()
+		case typ == "AUTH" && len(msg) >= 2 && isJSONString(msg[1]):
+			var challenge string
+			_ = json.Unmarshal(msg[1], &challenge)
+			if challenge == "" {
+				continue
+			}
+			c.challenge = challenge
+			r.authenticate(c)
+			if c.owed {
+				c.owed = false
+				r.resubscribe(c)
+			}
+		case typ == "CLOSED" && len(msg) >= 3 && isJSONString(msg[1]) && isJSONString(msg[2]):
+			var id, why string
+			_ = json.Unmarshal(msg[1], &id)
+			_ = json.Unmarshal(msg[2], &why)
+			if id != subscriptionID || !strings.HasPrefix(why, "auth-required:") {
+				continue
+			}
+			if c.challenge == "" {
+				c.owed = true
+				continue
+			}
+			r.authenticate(c)
+			r.resubscribe(c)
 		}
 	}
+}
+
+// authenticate answers the connection's challenge with an AUTH event signed by
+// the session key, unless it was answered already. The relay's OK for it is
+// not waited for: a refusal shows up as replies that never come.
+func (r *relay) authenticate(c *conn) {
+	if c.challenge == c.answered {
+		return
+	}
+	c.answered = c.challenge
+	e := &event{
+		CreatedAt: r.t.now().Unix(),
+		Kind:      kindAuth,
+		Tags:      [][]string{{"relay", r.url}, {"challenge", c.challenge}},
+	}
+	if e.sign(r.t.sk) != nil {
+		return
+	}
+	r.write(c, append(append([]byte(`["AUTH",`), e.marshal()...), ']'))
+}
+
+// resubscribe sends the subscription again, once per connection, so a relay
+// that closed it for want of AUTH can open it now.
+func (r *relay) resubscribe(c *conn) {
+	if c.resent {
+		return
+	}
+	c.resent = true
+	r.write(c, c.req)
+}
+
+func (r *relay) write(c *conn, msg []byte) {
+	ctx, cancel := context.WithTimeout(context.Background(), r.t.publishTimeout)
+	defer cancel()
+	_ = c.ws.Write(ctx, websocket.MessageText, msg)
 }
 
 // publish sends an event and waits for the relay's OK.

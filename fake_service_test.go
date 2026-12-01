@@ -8,6 +8,8 @@ package deadhop
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"maps"
 	"net"
@@ -106,12 +108,28 @@ type fakeService struct {
 	accepted   int // connections ever accepted
 	answerWith func(message obj, request *event) [][]byte
 	tools      map[string]any
+
+	// NIP-42, off unless auth is set: "hold" keeps a subscription waiting
+	// until the connection authenticates as its key (and closes it after
+	// holdFor), "close" closes it at once with auth-required.
+	auth       string
+	holdFor    time.Duration
+	challenges map[*websocket.Conn]string
+	authed     map[*websocket.Conn]map[string]bool
+	queued     map[*websocket.Conn][][]byte // events for a held subscription
+	auths      []*event                     // valid AUTH events, in order
+	authFrames int                          // AUTH messages from clients, valid or not
+	reqs       int                          // REQ messages from clients
 }
 
 type fakeSub struct {
 	id     string
 	kinds  []int
 	pubkey []string
+	held   bool
+	// closed is a subscription closed with auth-required. Its events are
+	// kept, as a relay stores them, for the client's next REQ.
+	closed bool
 }
 
 func newFakeService(t *testing.T) *fakeService {
@@ -122,6 +140,11 @@ func newFakeService(t *testing.T) *fakeService {
 		pubkey: xonly(sk),
 		subs:   map[*websocket.Conn]fakeSub{},
 		conns:  map[*websocket.Conn]bool{},
+
+		holdFor:    5 * time.Second,
+		challenges: map[*websocket.Conn]string{},
+		authed:     map[*websocket.Conn]map[string]bool{},
+		queued:     map[*websocket.Conn][][]byte{},
 		tools: map[string]any{
 			"get_info":       toolResult(testInfo(nil)),
 			"create_invoice": toolResult(testInvoice(nil)),
@@ -166,12 +189,30 @@ func (s *fakeService) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws.SetReadLimit(4 << 20)
-	s.set(func() { s.conns[ws] = true; s.accepted++ })
+	var auth, challenge string
+	s.set(func() {
+		s.conns[ws] = true
+		s.accepted++
+		auth = s.auth
+		if auth != "" {
+			challenge = randomHex(16)
+			s.challenges[ws] = challenge
+		}
+	})
 	defer func() {
-		s.set(func() { delete(s.subs, ws); delete(s.conns, ws) })
+		s.set(func() {
+			delete(s.subs, ws)
+			delete(s.conns, ws)
+			delete(s.challenges, ws)
+			delete(s.authed, ws)
+			delete(s.queued, ws)
+		})
 		_ = ws.CloseNow()
 	}()
 	ctx := context.Background()
+	if challenge != "" {
+		_ = ws.Write(ctx, websocket.MessageText, mustJSON([]any{"AUTH", challenge}))
+	}
 	for {
 		_, data, err := ws.Read(ctx)
 		if err != nil {
@@ -193,8 +234,34 @@ func (s *fakeService) handle(w http.ResponseWriter, r *http.Request) {
 			}
 			_ = json.Unmarshal(msg[1], &id)
 			_ = json.Unmarshal(msg[2], &filter)
-			s.set(func() { s.subs[ws] = fakeSub{id, filter.Kinds, filter.P} })
+			var held bool
+			s.set(func() {
+				s.reqs++
+				held = auth != "" && !slices.ContainsFunc(filter.P, func(p string) bool { return s.authed[ws][p] })
+			})
+			closed := held && auth == "close"
+			var flush [][]byte
+			s.set(func() {
+				s.subs[ws] = fakeSub{id, filter.Kinds, filter.P, held, closed}
+				if !held {
+					flush = s.queued[ws]
+					delete(s.queued, ws)
+				}
+			})
+			if closed {
+				_ = ws.Write(ctx, websocket.MessageText, mustJSON([]any{"CLOSED", id, "auth-required: authenticate first"}))
+				continue
+			}
+			if held {
+				go s.expire(ws, id)
+				continue
+			}
 			_ = ws.Write(ctx, websocket.MessageText, mustJSON([]any{"EOSE", id}))
+			for _, raw := range flush {
+				s.deliver(ws, id, raw)
+			}
+		case "AUTH":
+			s.authenticate(ws, challenge, msg)
 		case "EVENT":
 			var ev struct {
 				ID string `json:"id"`
@@ -213,6 +280,79 @@ func (s *fakeService) handle(w http.ResponseWriter, r *http.Request) {
 			_ = ws.Write(ctx, websocket.MessageText, mustJSON([]any{"OK", ev.ID, true, ""}))
 			s.serve(msg[1])
 		}
+	}
+}
+
+// authenticate checks an AUTH message from a client and, if it is valid,
+// activates a subscription held for its key.
+func (s *fakeService) authenticate(ws *websocket.Conn, challenge string, msg []json.RawMessage) {
+	ctx := context.Background()
+	s.set(func() { s.authFrames++ })
+	if len(msg) < 2 {
+		s.t.Errorf("relay: AUTH without an event")
+		return
+	}
+	ev, err := parseEvent(msg[1])
+	if err != nil || !ev.verify() || ev.Kind != kindAuth || ev.Content != "" ||
+		!slices.Equal(ev.tag("relay"), []string{"relay", s.url}) ||
+		!slices.Equal(ev.tag("challenge"), []string{"challenge", challenge}) {
+		s.t.Errorf("relay: bad AUTH %s (challenge %q)", msg[1], challenge)
+		_ = ws.Write(ctx, websocket.MessageText, mustJSON([]any{"OK", "", false, "invalid: bad auth"}))
+		return
+	}
+	var sub fakeSub
+	var activate bool
+	var flush [][]byte
+	s.set(func() {
+		s.auths = append(s.auths, ev)
+		if s.authed[ws] == nil {
+			s.authed[ws] = map[string]bool{}
+		}
+		s.authed[ws][ev.Pubkey] = true
+		sub = s.subs[ws]
+		if activate = sub.held && !sub.closed && slices.Contains(sub.pubkey, ev.Pubkey); activate {
+			sub.held = false
+			s.subs[ws] = sub
+			flush = s.queued[ws]
+			delete(s.queued, ws)
+		}
+	})
+	_ = ws.Write(ctx, websocket.MessageText, mustJSON([]any{"OK", ev.ID, true, ""}))
+	if !activate {
+		return
+	}
+	_ = ws.Write(ctx, websocket.MessageText, mustJSON([]any{"EOSE", sub.id}))
+	for _, raw := range flush {
+		s.deliver(ws, sub.id, raw)
+	}
+}
+
+// expire closes a subscription still held after holdFor.
+func (s *fakeService) expire(ws *websocket.Conn, id string) {
+	s.mu.Lock()
+	wait := s.holdFor
+	s.mu.Unlock()
+	time.Sleep(wait)
+	var held bool
+	s.set(func() {
+		if sub, ok := s.subs[ws]; ok && sub.id == id && sub.held {
+			held = true
+			delete(s.subs, ws)
+			delete(s.queued, ws)
+		}
+	})
+	if held {
+		_ = ws.Write(context.Background(), websocket.MessageText, mustJSON([]any{"CLOSED", id, "auth-required: no AUTH in time"}))
+	}
+}
+
+// closeAll closes every subscription with reason, as a relay may at any time.
+func (s *fakeService) closeAll(reason string) {
+	s.mu.Lock()
+	subs := maps.Clone(s.subs)
+	s.mu.Unlock()
+	for ws, sub := range subs {
+		_ = ws.Write(context.Background(), websocket.MessageText, mustJSON([]any{"CLOSED", sub.id, reason}))
 	}
 }
 
@@ -279,19 +419,36 @@ func (s *fakeService) broadcast(raw []byte) {
 		s.t.Errorf("broadcast: %v", err)
 		return
 	}
+	live := map[*websocket.Conn]fakeSub{}
 	s.mu.Lock()
-	subs := maps.Clone(s.subs)
-	s.mu.Unlock()
-	for ws, sub := range subs {
+	for ws, sub := range s.subs {
 		if !slices.Contains(sub.kinds, ev.Kind) {
 			continue
 		}
 		if p := ev.tag("p"); p == nil || !slices.Contains(sub.pubkey, p[1]) {
 			continue
 		}
-		msg := append(append(append([]byte(`["EVENT",`), mustJSON(sub.id)...), ','), raw...)
-		_ = ws.Write(context.Background(), websocket.MessageText, append(msg, ']'))
+		if sub.held {
+			s.queued[ws] = append(s.queued[ws], raw)
+			continue
+		}
+		live[ws] = sub
 	}
+	s.mu.Unlock()
+	for ws, sub := range live {
+		s.deliver(ws, sub.id, raw)
+	}
+}
+
+func (s *fakeService) deliver(ws *websocket.Conn, subID string, raw []byte) {
+	msg := append(append(append([]byte(`["EVENT",`), mustJSON(subID)...), ','), raw...)
+	_ = ws.Write(context.Background(), websocket.MessageText, append(msg, ']'))
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 // ── The service ─────────────────────────────────────────────────────────
