@@ -140,7 +140,8 @@ asked for:
 - **Who answered.** Anyone can publish an event to your key on a relay. Replies arrive
   encrypted (NIP-44) in a gift wrap signed by a throwaway key, so the wrap proves nothing. The
   client reads a reply only when the event inside is signed by the service's key and names
-  your request; it ignores everything else.
+  your request; it ignores everything else. A relay that asks (NIP-42) gets an AUTH signed by
+  the key the replies are addressed to, so it can keep them from anyone else reading that key.
 - **What it says.** Invoices and service info must have exactly the expected fields, in range.
   The `bip21` URI must pay exactly the invoice's address and amount, and an answer must be about
   the invoice id or amount you asked for.

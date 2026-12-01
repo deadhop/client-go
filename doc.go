@@ -52,4 +52,10 @@
 // and addressed to the service with a "p" tag. It is encrypted with NIP-44 v2
 // from a fresh throwaway key and sent as a kind 21059 gift wrap to every
 // relay. Replies come back the same way, as kind 21059 or 1059 wraps.
+//
+// When a relay sends a NIP-42 challenge, the client answers it once per
+// connection with a kind 22242 event signed by the key it reads replies for,
+// and subscribes again (once) if the relay closed the subscription with
+// "auth-required:". A relay that only delivers wraps to the key they name
+// needs this; others never ask.
 package deadhop
