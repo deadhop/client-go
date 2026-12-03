@@ -61,6 +61,10 @@ type Error struct {
 	// Message is the fixed text for Code, sometimes followed by a detail in
 	// parentheses (the relay's refusal, the service's reason for invalid params).
 	Message string
+	// Challenge is the spam check that lets the request through, with
+	// CodeCapacity only. It is nil when the service is simply busy, or sent a
+	// check this client does not understand. See Options.OnChallenge.
+	Challenge *Challenge
 
 	cause error
 }
@@ -150,6 +154,15 @@ func fromRPCError(raw json.RawMessage) *Error {
 	}
 	if code == string(CodeInvalidParams) {
 		return newError(CodeInvalidParams, reason(obj["message"]))
+	}
+	if code == string(CodeCapacity) {
+		// Anything but a well-formed check leaves a plain capacity.
+		e := newError(CodeCapacity, "")
+		data, _ := jsonObject(obj["data"])
+		if raw, ok := data["challenge"]; ok {
+			e.Challenge, _ = ParseChallenge(raw)
+		}
+		return e
 	}
 	for _, c := range errorCodes[:8] {
 		if code == string(c) {

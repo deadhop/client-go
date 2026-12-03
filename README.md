@@ -88,6 +88,43 @@ invoice, err := client.WaitForInvoice(ctx, id, deadhop.WaitOptions{
 })
 ```
 
+## Spam checks
+
+While a service sees invoice spam, it may answer `CreateInvoice` from a key without a recent
+pass with a check instead of an invoice: a `capacity` error that carries a `*deadhop.Challenge`
+(`e.Challenge`). The check has a work route (find a nonce: `WorkBits` of SHA-256 work on its
+token, 16 to 28 bits), a puzzle for people (`Puzzle`: a picture to read, turn or count, or two
+odd tiles out of twelve), or both. Passing one lets the key create a few invoices unchecked.
+
+`CreateInvoice` handles it for you. Without a hook it takes the work route: it mines on every
+CPU (stopped by the context) and sends the request again with the answer, when the check offers
+the route within `MaxPowBits`. Otherwise it returns the `capacity` error with the challenge. It
+answers at most two checks per call.
+
+To answer checks yourself (to show the puzzle to a person, say), set `Options.OnChallenge`.
+It is then the only route: return the answer, or `nil, nil` to give up with the `capacity`
+error.
+
+```go
+client, err := deadhop.New(deadhop.Options{
+	ServerPubkey: os.Getenv("DEADHOP_SERVER_PUBKEY"),
+	Relays:       strings.Split(os.Getenv("DEADHOP_RELAYS"), ","),
+	OnChallenge: func(ctx context.Context, ch *deadhop.Challenge) (*deadhop.ChallengeAnswer, error) {
+		if ch.WorkBits == 0 {
+			return nil, nil // puzzle only: give up
+		}
+		nonce, err := deadhop.SolveWork(ctx, ch.Token, ch.WorkBits)
+		if err != nil {
+			return nil, err
+		}
+		return &deadhop.ChallengeAnswer{Token: ch.Token, Nonce: nonce}, nil
+	},
+})
+```
+
+A puzzle answer goes in `ChallengeAnswer.Answer`, normalised with `deadhop.NormaliseAnswer`,
+together with `Puzzle.WorkBits` of work (`SolveWork` again). An operator key is never checked.
+
 ## Errors
 
 Every failure the service or the client reports is an `*deadhop.Error` with a stable `Code`,
@@ -106,8 +143,8 @@ if errors.As(err, &e) && e.Code == deadhop.CodeInvalidParams {
 | `unauthorized` | This key may not do that (is it in `DEADHOP_ADMINS`?) |
 | `invalid_params` | The request was refused as invalid (amount out of range, bad id) |
 | `not_found` | No such invoice |
-| `rate_limited`, `capacity`, `paused` | Try again later, or the operator stopped invoicing |
-| `pow_rejected`, `pow_failed` | The proof of work was refused (check the clock), or the service asks for more than `MaxPowBits` |
+| `rate_limited`, `capacity`, `paused` | Try again later, or the operator stopped invoicing. A `capacity` error may carry a spam check (see *Spam checks*) |
+| `pow_rejected`, `pow_failed` | The proof of work was refused (check the clock), or the service asks for more than `MaxPowBits` (or a check's token is malformed) |
 | `timeout`, `network` | The service did not answer on these relays |
 | `bad_response` | The answer failed validation and was discarded |
 | `internal` | The service had an internal error |
@@ -130,6 +167,10 @@ Full reference on [pkg.go.dev](https://pkg.go.dev/github.com/deadhop/client-go).
 | `WaitForInvoice(ctx, id, WaitOptions{Until, Interval})` | Polls until the status is in `Until` (default confirmed or expired) |
 | `CallTool(ctx, name, args)` | Any other tool, such as the operator tools, as unvalidated JSON |
 | `Close()` | Closes the relay connections; the next call opens them again |
+| `Options.OnChallenge` | Answers spam checks yourself; unset, `CreateInvoice` takes the work route |
+| `Challenge`, `Puzzle`, `Bitmap`, `ChallengeAnswer` | A spam check (`Error.Challenge`) and its answer |
+| `SolveWork(ctx, token, bits)` | The work of a check, on every CPU: the nonce, as lowercase hex |
+| `ChallengeWorkBits(token, nonce)`, `NormaliseAnswer(kind, raw)`, `ParseChallenge(raw)` | The rules of a check, as the service applies them |
 | `ParseInvoice`, `ParseInfo`, `ParseConfig`, `NormalizePubkey`, `URIMatches` | The checks behind the client, for your own use |
 
 ## What is checked

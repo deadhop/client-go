@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strconv"
 	"testing"
 )
 
@@ -23,10 +24,23 @@ type sharedVectors struct {
 	Invoice []valueCase `json:"invoice"`
 	Info    []valueCase `json:"info"`
 	Errors  []struct {
-		Error   json.RawMessage `json:"error"`
-		Code    ErrorCode       `json:"code"`
-		Message string          `json:"message"`
+		Error     json.RawMessage `json:"error"`
+		Code      ErrorCode       `json:"code"`
+		Message   string          `json:"message"`
+		Challenge bool            `json:"challenge"`
 	} `json:"errors"`
+	Challenge     []valueCase `json:"challenge"`
+	ChallengeWork []struct {
+		Token     string `json:"token"`
+		Nonce     string `json:"nonce"`
+		Bits      int    `json:"bits"`
+		FirstWith int    `json:"first_with"`
+	} `json:"challenge_work"`
+	AnswerNormalise []struct {
+		Kind   PuzzleKind `json:"kind"`
+		Raw    string     `json:"raw"`
+		Answer string     `json:"answer"`
+	} `json:"answer_normalise"`
 	ErrorMessages   map[ErrorCode]string `json:"error_messages"`
 	LeadingZeroBits []struct {
 		Hex  string `json:"hex"`
@@ -139,8 +153,8 @@ func TestVectorsErrors(t *testing.T) {
 	}
 	for _, c := range v.Errors {
 		e := fromRPCError(c.Error)
-		if e.Code != c.Code || e.Message != c.Message || e.Error() != c.Message {
-			t.Errorf("%s: got (%s, %q), want (%s, %q)", c.Error, e.Code, e.Message, c.Code, c.Message)
+		if e.Code != c.Code || e.Message != c.Message || e.Error() != c.Message || (e.Challenge != nil) != c.Challenge {
+			t.Errorf("%.200s: got (%s, %q, %v), want (%s, %q, %v)", c.Error, e.Code, e.Message, e.Challenge != nil, c.Code, c.Message, c.Challenge)
 		}
 	}
 }
@@ -165,6 +179,73 @@ func TestVectorsLeadingZeroBits(t *testing.T) {
 	for _, c := range v.LeadingZeroBits {
 		if got := LeadingZeroBits(c.Hex); got != c.Bits {
 			t.Errorf("%s: %d, want %d", c.Hex, got, c.Bits)
+		}
+	}
+}
+
+func TestVectorsChallenge(t *testing.T) {
+	v := loadVectors(t)
+	if len(v.Challenge) == 0 {
+		t.Fatal("no vectors")
+	}
+	for _, c := range v.Challenge {
+		t.Run(c.Name, func(t *testing.T) {
+			got, ok := ParseChallenge(c.Value)
+			if ok != c.OK {
+				t.Fatalf("got %v, want %v", ok, c.OK)
+			}
+			if !ok {
+				return
+			}
+			var want struct {
+				Token string `json:"token"`
+			}
+			_ = json.Unmarshal(c.Value, &want)
+			if got.Token != want.Token || got.V != 1 {
+				t.Fatalf("got %+v", got)
+			}
+		})
+	}
+}
+
+func TestVectorsChallengeWork(t *testing.T) {
+	v := loadVectors(t)
+	if len(v.ChallengeWork) == 0 {
+		t.Fatal("no vectors")
+	}
+	for _, c := range v.ChallengeWork {
+		if got, err := ChallengeWorkBits(c.Token, c.Nonce); err != nil || got != c.Bits {
+			t.Errorf("%s: %d, %v, want %d", c.Nonce, got, err, c.Bits)
+		}
+		if c.FirstWith == 0 {
+			continue
+		}
+		// The first nonce from 0 up, as a single miner finds it.
+		var n uint64
+		for {
+			bits, err := ChallengeWorkBits(c.Token, strconv.FormatUint(n, 16))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bits >= c.FirstWith {
+				break
+			}
+			n++
+		}
+		if got := strconv.FormatUint(n, 16); got != c.Nonce {
+			t.Errorf("first with %d bits: %s, want %s", c.FirstWith, got, c.Nonce)
+		}
+	}
+}
+
+func TestVectorsAnswerNormalise(t *testing.T) {
+	v := loadVectors(t)
+	if len(v.AnswerNormalise) == 0 {
+		t.Fatal("no vectors")
+	}
+	for _, c := range v.AnswerNormalise {
+		if got := NormaliseAnswer(c.Kind, c.Raw); got != c.Answer {
+			t.Errorf("%s %q: %q, want %q", c.Kind, c.Raw, got, c.Answer)
 		}
 	}
 }
