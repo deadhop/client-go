@@ -31,6 +31,17 @@
 // with the context; the client refuses up front work beyond
 // Options.MaxPowBits. An operator's key creates invoices without work.
 //
+// # Spam checks
+//
+// While the service sees invoice spam, CreateInvoice may meet a spam check: a
+// capacity *Error whose Challenge is set. Without Options.OnChallenge the
+// client takes the work route when the check offers it within MaxPowBits
+// (SolveWork, on every CPU, stopped by the context) and sends the request
+// again with the answer; otherwise it returns the error. With
+// Options.OnChallenge set, the hook alone answers. Either way a call answers
+// at most two checks. A malformed check is ignored: the error stays a plain
+// capacity.
+//
 // # Trust
 //
 // Every reply is checked before any of it reaches the caller. A reply is only

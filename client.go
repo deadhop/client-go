@@ -14,7 +14,7 @@ import (
 )
 
 // Version is this client's version, sent to the service in the handshake.
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 // ProtocolVersion is the MCP protocol version the client speaks.
 const ProtocolVersion = "2025-03-26"
@@ -55,6 +55,13 @@ type Options struct {
 	// ClientName is sent to the service in the handshake. Empty means
 	// DefaultClientName.
 	ClientName string
+	// OnChallenge answers the spam checks CreateInvoice meets (see
+	// Challenge). It returns the answer to send, or nil (and no error) to
+	// give up: CreateInvoice then returns the capacity *Error with the
+	// challenge. An error it returns is returned as is. Nil means the work
+	// route: SolveWork on every CPU when the challenge offers it within
+	// MaxPowBits, else the capacity *Error with the challenge.
+	OnChallenge func(ctx context.Context, challenge *Challenge) (*ChallengeAnswer, error)
 }
 
 // Client is a deadhop service. It connects on first use and is safe for
@@ -69,6 +76,7 @@ type Client struct {
 	clientName     string
 	publishTimeout time.Duration
 	pingInterval   time.Duration
+	onChallenge    func(context.Context, *Challenge) (*ChallengeAnswer, error)
 
 	mu      sync.Mutex
 	sess    *session
@@ -117,6 +125,7 @@ func New(opts Options) (*Client, error) {
 		clientName:     opts.ClientName,
 		publishTimeout: publishTimeout,
 		pingInterval:   pingInterval,
+		onChallenge:    opts.OnChallenge,
 	}
 	if c.connectTimeout <= 0 {
 		c.connectTimeout = DefaultConnectTimeout
@@ -276,6 +285,11 @@ type CreateInvoice struct {
 
 // CreateInvoice creates an invoice. A guest key first mines the proof of work
 // the service asks for, on every CPU; an operator's key does not.
+//
+// While the service sees spam it may answer with a spam check instead (a
+// capacity *Error with a Challenge). CreateInvoice then answers it, with
+// Options.OnChallenge or else the work route, and sends the request again
+// with the answer: at most twice per call.
 func (c *Client) CreateInvoice(ctx context.Context, req CreateInvoice) (Invoice, error) {
 	s, err := c.current(ctx)
 	if err != nil {
@@ -293,9 +307,24 @@ func (c *Client) CreateInvoice(ctx context.Context, req CreateInvoice) (Invoice,
 	if s.info.IsAdmin {
 		bits = 0
 	}
-	raw, err := c.tool(ctx, s.t, "create_invoice", args, c.callTimeout, bits)
-	if err != nil {
-		return Invoice{}, err
+	var raw json.RawMessage
+	for retries := 0; ; retries++ {
+		raw, err = c.tool(ctx, s.t, "create_invoice", args, c.callTimeout, bits)
+		var e *Error
+		if err == nil {
+			break
+		}
+		if !errors.As(err, &e) || e.Challenge == nil || retries == maxChallengeRetries {
+			return Invoice{}, err
+		}
+		answer, herr := c.answerChallenge(ctx, e.Challenge)
+		if herr != nil {
+			return Invoice{}, herr
+		}
+		if answer == nil {
+			return Invoice{}, err
+		}
+		args["challenge"] = answer
 	}
 	inv, err := ParseInvoice(raw)
 	if err != nil {
