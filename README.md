@@ -26,14 +26,14 @@ A deadhop service has no web address. Your code reaches it through Nostr relays,
 but the service's public key and a relay it listens on. This package handles that connection,
 the proof of work a public invoice needs, and checking every answer before you see it. It is
 the Go sibling of [`@deadhop/client`](https://github.com/deadhop/js/tree/main/packages/client)
-and has no UI: show the invoice with the JavaScript components, or your own page.
+and has no UI. Show the invoice with the JavaScript components, or on your own page.
 
 ```sh
 go get github.com/deadhop/client-go
 ```
 
-Go 1.24 or later. Pure Go, no cgo: the Nostr cryptography (BIP-340 signatures, NIP-44
-encryption) is built on [`btcec`](https://pkg.go.dev/github.com/btcsuite/btcd/btcec/v2) and
+It needs Go 1.24 or later, and it is pure Go with no cgo. The Nostr cryptography (BIP-340
+signatures, NIP-44 encryption) is built on [`btcec`](https://pkg.go.dev/github.com/btcsuite/btcd/btcec/v2) and
 `golang.org/x/crypto`, and is tested against the official vectors.
 
 ## Create an invoice and check it is paid
@@ -64,25 +64,27 @@ if err == nil && paid.Status == deadhop.StatusConfirmed && paid.AmountSat == 21_
 }
 ```
 
-Create one `Client` per process and share it: it is safe for concurrent use. It connects on
+Create one `Client` per process and share it, since it is safe for concurrent use. It connects on
 first use, keeps one connection, and tries again on the next call after a failure. Every call
 takes a `context.Context`; a deadline or a cancellation stops it.
 
-**Who signs.** Leave `SecretKey` empty and the client makes a throwaway key: a guest. A guest can create
-invoices only if the service allows public invoicing, and first mines the proof of work it asks
-for (across every CPU; tens of milliseconds at 16 bits). Set an `nsec` (or hex)
-whose public key is in the service's operators (`DEADHOP_ADMINS`) to skip the work. **An
-operator key can also manage the service:** keep it in your server's secrets. See
+### Who signs
+
+Leave `SecretKey` empty and the client makes a throwaway key, which makes it a guest. A guest can
+create invoices only if the service allows public invoicing, and it first mines the work the
+service asks for (across every CPU; tens of milliseconds at 16 bits). Set an `nsec` (or hex)
+whose public key is in the service's operators (`DEADHOP_ADMINS`) to skip the work. An operator
+key can also manage the service, so keep it in your server's secrets. See
 [Give your backend a key](https://deadhop.run/docs/integrate-backend.html#give-your-backend-a-key).
 
 ## Check before you fulfil
 
-- `detected` means the payment was seen, not that it is final: an unconfirmed payment can still
-  disappear. Wait for `confirmed`.
-- An `expired` invoice can still become `confirmed`: the service keeps watching for late
-  payments.
-- Check the amount too, when someone else created the invoice.
-- There are no webhooks. Poll `GetInvoice`, or wait in a goroutine:
+`detected` means the payment has been seen. It is not final yet, and an unconfirmed payment can
+still disappear, so wait for `confirmed`. An `expired` invoice can still become `confirmed`,
+because the service keeps watching for late payments. When someone else created the invoice,
+check the amount too.
+
+There are no webhooks. Poll `GetInvoice`, or wait in a goroutine:
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
@@ -96,18 +98,18 @@ invoice, err := client.WaitForInvoice(ctx, id, deadhop.WaitOptions{
 ## Spam checks
 
 While a service sees invoice spam, it may answer `CreateInvoice` from a key without a recent
-pass with a check instead of an invoice: a `capacity` error that carries a `*deadhop.Challenge`
-(`e.Challenge`). The check has a work route (find a nonce: `WorkBits` of SHA-256 work on its
-token, 16 to 28 bits), a puzzle for people (`Puzzle`: a picture to read, turn or count, or two
-odd tiles out of twelve), or both. Passing one lets the key create a few invoices unchecked.
+pass with a check instead of an invoice. The check comes as a `capacity` error that carries a
+`*deadhop.Challenge` (`e.Challenge`). It offers a work route, a puzzle for people, or both. The
+work route asks for a nonce that gives `WorkBits` of SHA-256 work on its token, 16 to 28 bits.
+The puzzle (`Puzzle`) is a picture to read, turn or count, or two odd tiles out of twelve. Passing one lets the key create a few invoices unchecked.
 
-`CreateInvoice` handles it for you. Without a hook it takes the work route: it mines on every
+`CreateInvoice` handles it for you. Without a hook it takes the work route. It mines on every
 CPU (stopped by the context) and sends the request again with the answer, when the check offers
 the route within `MaxPowBits`. Otherwise it returns the `capacity` error with the challenge. It
 answers at most two checks per call.
 
 To answer checks yourself (to show the puzzle to a person, say), set `Options.OnChallenge`.
-It is then the only route: return the answer, or `nil, nil` to give up with the `capacity`
+It is then the only route. It returns the answer, or `nil, nil` to give up with the `capacity`
 error.
 
 ```go
@@ -132,8 +134,8 @@ together with `Puzzle.WorkBits` of work (`SolveWork` again). An operator key is 
 
 ## Errors
 
-Every failure the service or the client reports is an `*deadhop.Error` with a stable `Code`,
-and a `Message` fit to show to people:
+Every failure the service or the client reports is an `*deadhop.Error` with a stable `Code`
+and a `Message` fit to show to people.
 
 ```go
 _, err := client.CreateInvoice(ctx, deadhop.CreateInvoice{AmountSat: 500})
@@ -156,8 +158,8 @@ if errors.As(err, &e) && e.Code == deadhop.CodeInvalidParams {
 
 A context deadline gives `timeout`, which also matches `context.DeadlineExceeded` with
 `errors.Is`; a cancelled context returns `context.Canceled`. `client.Info(ctx)` returns the
-service's limits (`MinAmountSat`, `MaxAmountSat`, `MaxExpirySecs`, …) and the proof of work it
-asks of your key.
+service's limits (`MinAmountSat`, `MaxAmountSat`, `MaxExpirySecs`, …) and how much proof of work
+it asks of your key.
 
 ## API
 
@@ -181,23 +183,24 @@ Full reference on [pkg.go.dev](https://pkg.go.dev/github.com/deadhop/client-go).
 ## What is checked
 
 The client refuses an answer before you see it when it is not the service's or not what you
-asked for:
+asked for.
 
-- **Who answered.** Anyone can publish an event to your key on a relay. Replies arrive
-  encrypted (NIP-44) in a gift wrap signed by a throwaway key, so the wrap proves nothing. The
-  client reads a reply only when the event inside is signed by the service's key and names
-  your request; it ignores everything else. A relay that asks (NIP-42) gets an AUTH signed by
-  the key the replies are addressed to, so it can keep them from anyone else reading that key.
-- **What it says.** Invoices and service info must have exactly the expected fields, in range.
-  The `bip21` URI must pay exactly the invoice's address and amount, and an answer must be about
-  the invoice id or amount you asked for.
+It checks who answered. Anyone can publish an event to your key on a relay. Replies arrive
+encrypted (NIP-44) in a gift wrap signed by a throwaway key, so the wrap proves nothing. The
+client reads a reply only when the event inside is signed by the service's key and names your
+request, and it ignores everything else. A relay that asks (NIP-42) gets an AUTH signed by the
+key the replies are addressed to, so it can keep them from anyone else reading that key.
 
-These are the same rules as the JavaScript client's: both are tested against one set of cases
+It checks what the answer says. Invoices and service info must have exactly the expected fields,
+in range. The `bip21` URI must pay exactly the invoice's address and amount, and an answer must
+be about the invoice id or amount you asked for.
+
+The JavaScript client follows the same rules, and both are tested against one set of cases
 (`testdata/vectors.json`, generated from `@deadhop/client` by `testdata/gen-vectors.mjs`).
 
 ## Develop
 
-Requirements: Go 1.24+ and [`just`](https://github.com/casey/just).
+You need Go 1.24+ and [`just`](https://github.com/casey/just).
 
 ```sh
 just check      # gofmt, go vet, staticcheck, go mod tidy, tests with -race
@@ -231,7 +234,7 @@ just e2e
 └── RELEASING.md        versions and tags
 ```
 
-A release is a `vX.Y.Z` tag: see [RELEASING.md](RELEASING.md).
+A release is a `vX.Y.Z` tag. [RELEASING.md](RELEASING.md) has the steps.
 
 ## Contributing
 
